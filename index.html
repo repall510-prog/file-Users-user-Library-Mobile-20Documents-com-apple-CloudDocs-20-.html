@@ -97,9 +97,9 @@ const mobile=/iPhone|iPad|Android/.test(navigator.userAgent)||(navigator.maxTouc
 const CAP=mobile?16.7e6:36e6; // 出力画素数の上限(iPhoneのcanvas制限)
 const SL=[['dn','ノイズ除去'],['sh','くっきり'],['li','明るく'],['sa','鮮やか']];
 const PRE={標準:[30,40,0,0],SNS画像:[55,50,0,10],暗い所:[70,35,45,15],古い写真:[45,60,15,30]};
-let S={mode:'hq',scale:4,dn:30,sh:40,li:0,sa:0};
-try{const o=JSON.parse(localStorage.getItem('koga2')||'{}');for(const k in S)if(typeof o[k]===typeof S[k])S[k]=o[k]}catch{}
-let cur=null,ai=null,busy=null,result=null,zoom=1,px=0,py=0,split=50,frameMs=0;
+let S={mode:'max',scale:4,dn:30,sh:40,li:0,sa:0};
+try{const o=JSON.parse(localStorage.getItem('koga3')||'{}');for(const k in S)if(typeof o[k]===typeof S[k])S[k]=o[k]}catch{}
+let photoMode=S.mode,cur=null,ai=null,busy=null,result=null,zoom=1,px=0,py=0,split=50,frameMs=0;
 
 /* ---------- GPUフィルター ---------- */
 const VS=`#version 300 es
@@ -150,31 +150,49 @@ function Engine(){
 }
 let E=null;try{E=Engine()}catch(e){console.error(e)}
 
-/* ---------- AI超解像 (ESRGAN-slim, MIT) ---------- */
-const AI={m:{},
+/* ---------- AI超解像 (Real-ESRGAN, BSD-3) ---------- */
+const AI={gpu:true,
   script:s=>new Promise((ok,no)=>{const e=document.createElement('script');e.src=s;e.onload=ok;e.onerror=()=>{e.remove();no(Error('load'))};document.head.append(e)}),
-  async load(x){
+  // 新しいGPU機能(WebGPU)が使えれば使い、だめならWebGL
+  async init(){
     if(!window.tf)await AI.script('tf.min.js');
-    await tf.ready();if(AI.m[x])return AI.m[x];
-    window.SRMODEL??={};if(!SRMODEL[x])await AI.script(`model-x${x}.js`);
-    const{json,b64}=SRMODEL[x],bin=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
-    const m=await tf.loadLayersModel(tf.io.fromMemory({modelTopology:json.modelTopology,weightSpecs:json.weightsManifest.flatMap(g=>g.weights),weightData:bin.buffer}));
-    return AI.m[x]=m},
-  /* 最高画質: Real-ESRGAN general x4v3 (BSD-3)。k=0で質感重視、k=1でノイズ除去重視に2つの重みを混ぜる */
+    if(AI.gpu&&navigator.gpu){try{if(!tf.findBackendFactory('webgpu'))await AI.script('tf-webgpu.min.js');if(await tf.setBackend('webgpu')){await tf.ready();return}}catch(e){console.warn(e)}AI.gpu=false}
+    AI.gpu=false;await tf.setBackend('webgl');await tf.ready()},
+  half(buf){const h=new Uint16Array(buf),f=new Float32Array(h.length),t=AI.tab??=Float32Array.from({length:65536},(_,i)=>{const e=i>>10&31,m=i&1023;return(i>>15?-1:1)*(e?2**(e-15)*(1+m/1024):m*2**-24)});for(let i=0;i<h.length;i++)f[i]=t[h[i]];return f},
+  drop(n){const q=AI[n];if(q?.v){q.v.forEach(t=>t.dispose());q.v=[];q.k=-1}},
+  /* 最高画質: Real-ESRGAN x4plus / x2plus (RRDBNet 23段) */
+  async loadMax(x,job){
+    await AI.init();AI.drop('q');
+    if(AI.big?.k!==x){AI.drop('big');const r=await fetch(`model-max-x${x}.bin`);if(!r.ok)throw Error('load');
+      const u=new Uint8Array(+(x===4?33395974:33406342));let o=0;const rd=r.body.getReader();for(;;){const{done,value}=await rd.read();if(done)break;if(job.stop){rd.cancel();throw Error('stop')}u.set(value,o);o+=value.length;prog(o/u.length,`高性能AIを読み込んでいます ${Math.round(o/1e6)}/${Math.round(u.length/1e6)}MB(初回だけ)`)}
+      if(o!==u.length)throw Error('load');
+      const f=AI.half(u.buffer),v=[];o=0;const add=s=>{const n=s.reduce((a,b)=>a*b);v.push(tf.tensor(f.slice(o,o+n),s));o+=n},conv=(i,c)=>{add([3,3,i,c]);add([c])};
+      conv(x===2?12:3,64);for(let i=0;i<69;i++){for(let q=0;q<4;q++)conv(64+32*q,32);conv(192,64)}for(let i=0;i<4;i++)conv(64,64);conv(64,3);AI.big={k:x,v}}
+    const V=AI.big.v,C=(t,i,act)=>tf.fused.conv2d({x:t,filter:V[i*2],bias:V[i*2+1],strides:1,pad:'same',...(act?{activation:'leakyrelu',leakyreluAlpha:.2}:{})}),keep=Math.max(0,(30-S.dn)/30)*.35;
+    return{predict(t){
+      let a=t.div(255);const[,h0,w0]=a.shape;if(x===2&&(h0%2||w0%2))a=tf.mirrorPad(a,[[0,0],[0,h0%2],[0,w0%2],[0,0]],'symmetric');const[,h,w]=a.shape;
+      const inp=x===2?a.reshape([h/2,2,w/2,2,3]).transpose([0,2,4,1,3]).reshape([1,h/2,w/2,12]):a,f0=C(inp,0);let y=f0;
+      // 途中の結果はこまめに捨てて、メモリを節約する
+      const next=(fn,old)=>{const n=tf.tidy(fn);if(old!==f0)old.dispose();return n};
+      for(let i=0;i<23;i++){const z=y;y=next(()=>{let b=z;for(let j=0;j<3;j++)b=tf.tidy(()=>{const c=1+(i*3+j)*5,p=b;let fs=p;for(let q=0;q<4;q++)fs=tf.concat([fs,C(fs,c+q,1)],3);return C(fs,c+4).mul(.2).add(p)});return b.mul(.2).add(z)},z)}
+      const up=q=>tf.image.resizeNearestNeighbor(q,[q.shape[1]*2,q.shape[2]*2]);
+      {const z=y;y=next(()=>C(z,346).add(f0),z)}for(const i of[347,348]){const z=y;y=next(()=>C(up(z),i,1),z)}{const z=y;y=next(()=>C(z,349,1),z)}{const z=y;y=next(()=>C(z,350),z)}
+      if(keep)y=y.mul(1-keep).add(tf.image.resizeBilinear(a,[h*x,w*x],false,true).mul(keep));
+      return y.slice([0,0,0,0],[1,h0*x,w0*x,3]).mul(255)}}},
+  /* 標準: Real-ESRGAN general x4v3。k=0で質感重視、k=1でノイズ除去重視に2つの重みを混ぜる */
   async loadHQ(k){
-    if(!window.tf)await AI.script('tf.min.js');await tf.ready();
+    await AI.init();AI.drop('big');
     window.HQMODEL??={};for(const n of['a','b'])if(!HQMODEL[n])await AI.script(`model-hq-${n}.js`);
     const q=AI.q??={k:-1,v:[]};
-    if(!q.a)for(const n of['a','b']){const h=new Uint16Array(Uint8Array.from(atob(HQMODEL[n]),c=>c.charCodeAt(0)).buffer),f=q[n]=new Float32Array(h.length);
-      for(let i=0;i<h.length;i++){const e=h[i]>>10&31,m=h[i]&1023;f[i]=(h[i]>>15?-1:1)*(e?2**(e-15)*(1+m/1024):m*2**-24)}}
+    if(!q.a)for(const n of['a','b'])q[n]=AI.half(Uint8Array.from(atob(HQMODEL[n]),c=>c.charCodeAt(0)).buffer);
     if(q.k!==k){q.v.forEach(t=>t.dispose());q.v=[];let o=0;const f=new Float32Array(q.a.length);for(let i=0;i<f.length;i++)f[i]=q.a[i]*k+q.b[i]*(1-k);
       const add=s=>{const n=s.reduce((a,b)=>a*b);q.v.push(tf.tensor(f.slice(o,o+n),s));o+=n};
       add([3,3,3,64]);add([64]);add([64]);for(let i=0;i<32;i++){add([3,3,64,64]);add([64]);add([64])}add([3,3,64,48]);add([48]);q.k=k}
-    return{predict(t){const v=q.v;let x=t.div(255),y=x,i=0;for(;i<99;i+=3)y=tf.fused.conv2d({x:y,filter:v[i],bias:v[i+1],strides:1,pad:'same',activation:'prelu',preluActivationWeights:v[i+2]});
+    return{predict(t){const v=q.v;let x=t.div(255),y=x,i=0;for(;i<99;i+=3){const z=y;y=tf.fused.conv2d({x:z,filter:v[i],bias:v[i+1],strides:1,pad:'same',activation:'prelu',preluActivationWeights:v[i+2]});if(i)z.dispose()}
       y=tf.depthToSpace(tf.conv2d(y,v[99],1,'same').add(v[100]),4,'NHWC');return y.add(tf.image.resizeNearestNeighbor(x,[y.shape[1],y.shape[2]])).mul(255)}}},
   async run(src,w,h,x,out,on,job){
-    const hq=S.mode==='hq',base=hq?await AI.loadHQ(Math.min(1,S.dn/60)):await AI.load(x),PAD=hq?16:12,N=hq?(mobile?160:224):mobile?128:192,
-      m=hq&&x<4?{predict:t=>tf.avgPool(base.predict(t).clipByValue(0,255),4/x,4/x,'valid')}:base,TW=Math.min(w,N),TH=Math.min(h,N),step=N-PAD*2;
+    const max=S.mode==='max',m0=max?(x===4?4:2):4,base=max?await AI.loadMax(m0,job):await AI.loadHQ(Math.min(1,S.dn/60)),PAD=max?(x===4?10:20):16,N=max?(x===4?(mobile?96:160):(mobile?192:256)):mobile?160:224,
+      TW=Math.min(w,N),TH=Math.min(h,N),step=N-PAD*2,m=x<m0?{predict:t=>tf.avgPool(base.predict(t).clipByValue(0,255),m0/x,m0/x,'valid')}:base;
     if(out.width!==w*x||out.height!==h*x){out.width=w*x;out.height=h*x}
     const g=src.getContext('2d',{willReadFrequently:true}),og=out.getContext('2d');
     const cut=(L,T)=>{const a=[];if(L<=T)return[[0,0,L]];for(let p=0;p<L;p+=step)a.push([Math.max(0,Math.min(p-PAD,L-T)),p,Math.min(L,p+step)]);return a};
@@ -194,16 +212,16 @@ const AI={m:{},
 const even=v=>Math.max(2,Math.round(v/2)*2);
 function plan(){const{w,h}=cur,side=E?Math.min(E.max,cur.video?3840:16384):4096;
   let f=Math.min(S.scale,Math.sqrt((cur.video?8.4e6:CAP)/(w*h)),side/Math.max(w,h));
-  let x=S.mode==='hq'?(f>=3.99?4:f>=1.99?2:1):S.mode==='ai'&&S.scale>1?(f>=3.99?4:f>=1.99?2:0):0;if(cur.video&&x===4)x=2;
+  let x=S.mode==='fast'?0:f>=3.99?4:f>=1.99?2:1;if(x===4&&(cur.video||(S.mode==='max'&&w*h>5e5)))x=2;
   if(f>1&&f<1.2)f=1;const W=cur.video?even(w*f):Math.round(w*f),H=cur.video?even(h*f):Math.round(h*f);
   return{x,W,H,f,capped:f<S.scale-.01}}
 const par=()=>({dn:S.dn/100,sh:S.sh/100,li:S.li/100,sa:S.sa/100});
-const fin=()=>({sh:S.sh/100*(S.mode==='hq'?.3:.45),li:S.li/100,sa:S.sa/100});
+const fin=()=>({sh:S.sh/100*(S.mode==='max'?.22:.3),li:S.li/100,sa:S.sa/100});
 const key=()=>cur.id+'/'+S.mode+plan().x+'/'+S.dn+(cur.video?'/'+cur.t:'');
 const ready=()=>ai&&ai.key===key();
 const mk=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
 const tmp=mk(1,1);
-function clean(src,w,h,temporal){E.run(src,w,h,w,h,{dn:S.dn/100*(S.mode==='hq'?.4:1),temporal});if(tmp.width!==w||tmp.height!==h){tmp.width=w;tmp.height=h}tmp.getContext('2d',{willReadFrequently:true}).drawImage(E.cv,0,0);return tmp}
+function clean(src,w,h,temporal){E.run(src,w,h,w,h,{dn:S.dn/100*.4,temporal});if(tmp.width!==w||tmp.height!==h){tmp.width=w;tmp.height=h}tmp.getContext('2d',{willReadFrequently:true}).drawImage(E.cv,0,0);return tmp}
 
 /* ---------- 表示 ---------- */
 let raf=0;const draw=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;if(cur&&!busy&&!result)render()})};
@@ -218,8 +236,8 @@ function pan(dx,dy){const r=$('stage').getBoundingClientRect();px=Math.min(0,Mat
 const seg=(id,items,get,set)=>{$(id).replaceChildren(...items.map(([v,t])=>{const b=document.createElement('button');b.type='button';b.textContent=t;b.dataset.v=v;b.onclick=()=>{set(v);ui()};return b}));$(id).get=get};
 const mark=id=>{for(const b of $(id).children)b.setAttribute('aria-pressed',b.dataset.v===String($(id).get()))};
 seg('zoom',[[1,'全体'],[3,'3倍'],[6,'6倍']],()=>zoom,v=>setZoom(v));
-const change=()=>{result&&clearResult();try{localStorage.setItem('koga2',JSON.stringify(S))}catch{}draw()};
-seg('mode',[['hq','最高画質'],['ai','AI(速め)'],['fast','すぐ']],()=>S.mode,v=>{S.mode=v;say('');change()});
+const change=()=>{result&&clearResult();try{localStorage.setItem('koga3',JSON.stringify(S))}catch{}draw()};
+seg('mode',[['max','最高画質'],['hq','標準'],['fast','すぐ']],()=>S.mode,v=>{S.mode=v;if(!cur?.video)photoMode=v;say('');change()});
 seg('scale',[[1,'そのまま'],[2,'2倍'],[4,'4倍']],()=>S.scale,v=>{S.scale=v;change()});
 seg('pre',Object.keys(PRE).map(k=>[k,k]),()=>Object.keys(PRE).find(k=>PRE[k].every((v,i)=>v===S[SL[i][0]])),v=>{SL.forEach(([k],i)=>S[k]=PRE[v][i]);change()});
 $('sl').innerHTML=SL.map(([k,t])=>`<div class="row"><label for="s-${k}">${t}</label><input type="range" id="s-${k}" min="0" max="100"><output id="o-${k}"></output></div>`).join('');
@@ -232,13 +250,13 @@ function ui(){
   if(!cur)return;const p=plan(),v=cur.video,need=p.x&&!ready();
   $('info').textContent=`${cur.sample?'見本 ':''}${cur.w}×${cur.h} → ${p.W}×${p.H}`;
   $('rangebox').hidden=$('seekrow').hidden=!v;
-  let n=S.mode==='hq'?(v?'1コマずつ大きなAIで描き直します。1分の動画で何時間もかかることがあるため、まず5秒で試してください。':'大きなAIがノイズや圧縮の荒れを取り、輪郭と質感を描き直します。大きい写真は数分以上かかります。'):S.mode==='ai'?(v?'1コマずつAIで描き直します。とても時間がかかるので、短い動画向けです。':'軽いAIで輪郭を描き直します。荒れの少ない画像向きです。'):(v?'動画向き。ノイズ除去と拡大、輪郭の補正をまとめて行います。':'その場で仕上がります。大きい写真に向いています。');
-  if(S.mode==='ai'&&!p.x)n=S.scale===1?'「そのまま」の大きさではAIを使わず、補正だけ行います。':'元がすでに十分大きいため、AIの拡大は使わず補正だけ行います。';
-  else if(S.mode==='hq'&&p.x===1&&S.scale>1&&p.f<=1)n+=' 元がすでに大きいため、大きさは変えずに画質だけ上げます。';
+  $('mode').firstChild.hidden=!!v;
+  let n=S.mode==='max'?'いちばん大きなAIが、毛や肌の質感まで描き直します。小さい写真で数十秒、大きい写真は10分以上かかることがあります。':S.mode==='hq'?(v?'1コマずつAIで描き直します。1分の動画で何時間もかかることがあるため、まず5秒で試してください。':'中くらいのAIで描き直します。最高画質より何倍も速く終わります。'):(v?'動画向き。ノイズ除去と拡大、輪郭の補正をまとめて行います。':'その場で仕上がります。AIは使いません。');
+  if(p.x===1&&S.scale>1&&p.f<=1)n+=' 元がすでに大きいため、大きさは変えずに画質だけ上げます。';
   else if(p.capped&&S.scale>1)n+=` この端末で扱える大きさに合わせ、${p.f.toFixed(1)}倍にします。`;
   $('modenote').textContent=n;
   $('go').hidden=!!busy||!!result||(!v&&!need);$('save').hidden=!!busy||(v?!result:!!need);
-  $('go').textContent=v?'動画を高画質にする':S.mode==='hq'?'最高画質にする':'AIで高画質にする';
+  $('go').textContent=v?'動画を高画質にする':S.mode==='max'?'最高画質にする':'高画質にする';
   $('save').textContent=v?`動画を保存する(${(result?.size/1e6||0).toFixed(1)}MB)`:'写真を保存する'}
 const prog=(f,t)=>{$('bar').firstChild.style.width=f*100+'%';if(t)$('ptext').textContent=t};
 
@@ -250,7 +268,7 @@ const evt=(e,n,ms=15000)=>new Promise((ok,no)=>{const t=setTimeout(()=>no(Error(
 async function openPhoto(blob,name,sample){const url=URL.createObjectURL(blob),im=new Image();im.src=url;try{await im.decode()}finally{URL.revokeObjectURL(url)}
   let w=im.naturalWidth,h=im.naturalHeight;const f=Math.min(1,Math.sqrt(CAP/(w*h)),(E?.max||4096)/Math.max(w,h));w=Math.round(w*f);h=Math.round(h*f);
   const c=mk(w,h),g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,w,h);g.drawImage(im,0,0,w,h);
-  reset({id:++seq,name,w,h,src:c,sample});if(f<1)say('とても大きい写真なので、この端末で扱える大きさに縮めて処理します。')}
+  S.mode=photoMode;reset({id:++seq,name,w,h,src:c,sample});if(f<1)say('とても大きい写真なので、この端末で扱える大きさに縮めて処理します。')}
 async function openVideo(blob,name){const v=document.createElement('video'),url=URL.createObjectURL(blob);Object.assign(v,{muted:true,playsInline:true,preload:'auto',src:url});v.load();
   try{if(v.readyState<2)await evt(v,'loadeddata')}catch(e){URL.revokeObjectURL(url);throw e}
   if(!v.videoWidth){URL.revokeObjectURL(url);throw Error('decode')}
@@ -262,16 +280,19 @@ $('file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)r
 let sk=0;$('seek').oninput=()=>{clearResult();clearTimeout(sk);sk=setTimeout(()=>{if(!cur?.video)return;const v=cur.src,t=+$('seek').value;v.onseeked=()=>{cur.t=t;E.reset();draw()};v.currentTime=t},60)};
 
 /* ---------- 実行 ---------- */
-async function job(fn){const j=busy={stop:false};prog(0,'準備しています…');say('');ui();
+async function job(fn){const j=busy={stop:false};let lock=null;navigator.wakeLock?.request('screen').then(l=>busy===j?lock=l:l.release()).catch(()=>{});prog(0,'準備しています…');say('');ui();
   try{await fn(j)}catch(x){if(j.stop)say('中止しました。');else{console.error(x);
-    if(x.message==='broken'||(S.mode!=='fast'&&!cur.video)){const was=S.mode;S.mode=was==='hq'?'ai':'fast';say(`この端末では「${was==='hq'?'最高画質':'AI(速め)'}」を動かせなかったため、「${was==='hq'?'AI(速め)':'すぐ'}」に切り替えました。もう一度試すこともできます。`)}
+    if(x.message==='load')say('AIを読み込めませんでした。通信状態を確かめて、もう一度試してください。');
+    else if(x.message==='broken'||(S.mode!=='fast'&&!cur.video)){const max=S.mode==='max';S.mode=max?'hq':'fast';say(`この端末では「${max?'最高画質':'標準'}」を動かせなかったため、「${max?'標準':'すぐ'}」に切り替えました。もう一度試すこともできます。`)}
     else say(x.show||'処理の途中で止まりました。大きさを下げるか、短い範囲で試してください。')}}
-  busy=null;if(cur&&!result)render();ui()}
+  busy=null;lock?.release().catch(()=>{});if(cur&&!result)render();ui()}
 $('stop').onclick=()=>{if(busy){busy.stop=true;busy.cancel?.()}};
-const MB=()=>`AIを準備しています(初回だけ約${S.mode==='hq'?8:3}MBを読み込みます)`;
-const goPhoto=j=>(async()=>{const p=plan(),k=key(),t0=performance.now();prog(0,MB());await new Promise(r=>setTimeout(r,50));
-  const s=S.mode==='hq'?cur.src:clean(cur.src,cur.w,cur.h),cv=mk(1,1);
-  await AI.run(s,cur.w,cur.h,p.x,cv,f=>prog(f,`AIで描き直しています ${Math.round(f*100)}%・残り約${dur((performance.now()-t0)/1000/f*(1-f))}`),j);
+const MB=()=>`AIを準備しています(初回だけ約${S.mode==='max'?34:8}MBを読み込みます)`;
+const goPhoto=j=>(async()=>{const p=plan(),k=key();prog(0,MB());await new Promise(r=>setTimeout(r,50));
+  E.free();let cv=mk(1,1);
+  let t1=0,first=0;const go=()=>AI.run(cur.src,cur.w,cur.h,p.x,cv,f=>{const n=performance.now();if(!first){first=f;t1=n;prog(f,'AIで描き直しています')}
+    else prog(f,`AIで描き直しています ${Math.round(f*100)}%・残り約${dur((n-t1)/1000/(f-first)*(1-f))}`)},j);
+  try{await go()}catch(e){if(j.stop||!AI.gpu)throw e;console.warn('WebGPU→WebGL',e);AI.gpu=false;AI.drop('q');AI.drop('big');t1=first=0;await go()}
   ai={key:k,cv}})();
 async function goVideo(j){
   if(!window.VideoEncoder)throw Object.assign(Error('codec'),{show:'このブラウザは動画の書き出しに対応していません。iOSを最新にするか、パソコンのChromeで開いてください。'});
@@ -285,7 +306,7 @@ async function goVideo(j){
   if(!codec)throw Object.assign(Error('codec'),{show:'この端末には動画を書き出す機能がありません。'});
   const total=await input.computeDuration(),part=$('range').value==='part',a=part?Math.min(cur.t,Math.max(0,total-1)):0,b=part?Math.min(total,a+5):total;
   const target=new M.BufferTarget(),output=new M.Output({format:new M.Mp4OutputFormat({fastStart:'in-memory'}),target}),w=cur.w,h=cur.h,fr=mk(w,h),fg=fr.getContext('2d',{willReadFrequently:!!p.x}),big=mk(1,1),out=mk(W,H),og=out.getContext('2d');
-  if(p.x){prog(0,MB());S.mode==='hq'?await AI.loadHQ(Math.min(1,S.dn/60)):await AI.load(p.x)}
+  if(p.x){prog(0,MB());await AI.loadHQ(Math.min(1,S.dn/60))}
   E.reset();const t0=performance.now(),all=Math.max(1,(b-a)*fps);let n=0;
   const conv=await M.Conversion.init({input,output,...(part?{trim:{start:a,end:b}}:{}),video:{codec,bitrate:rate(),forceTranscode:true,allowTransformationMetadata:false,processedWidth:W,processedHeight:H,
     process:async s=>{if(j.stop)return null;s.draw(fg,0,0,w,h);
@@ -329,7 +350,7 @@ const ro=new ResizeObserver(()=>pan(0,0));ro.observe(st)}
 ui();if(!E)say('この端末では画像処理(WebGL2)が使えません。別のブラウザで開いてください。');
 else(async()=>{try{const get=async u=>{const r=await fetch(u);if(!r.ok)throw Error(u);return r.blob()},[a,b]=await Promise.all([get('sample.jpg'),get('sample-x4.webp')]);if(cur)return;
   await openPhoto(a,'見本',true);const im=new Image(),u=URL.createObjectURL(b);im.src=u;await im.decode();const c=mk(im.naturalWidth,im.naturalHeight);c.getContext('2d').drawImage(im,0,0);URL.revokeObjectURL(u);
-  if(!cur.sample)return;S.mode='hq';S.scale=4;[S.dn,S.sh,S.li,S.sa]=PRE.標準;ai={key:key(),cv:c};setZoom(3,$('stage').clientWidth*.5,$('stage').clientHeight*.35);draw()}
+  if(!cur.sample)return;S.mode=photoMode='max';S.scale=4;[S.dn,S.sh,S.li,S.sa]=PRE.標準;ai={key:key(),cv:c};setZoom(3,$('stage').clientWidth*.5,$('stage').clientHeight*.35);draw()}
   catch(x){console.error(x);if(!cur)$('info').textContent='写真か動画を選んでください'}})();
 }
 if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
